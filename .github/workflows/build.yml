@@ -1,0 +1,728 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: tulis semua file parent-app
+        run: |
+          mkdir -p parent-app/app/src/main/java/com/jaccksallas/ortu/parent
+          printf 'android.useAndroidX=true\nandroid.enableJetifier=true\n' > parent-app/gradle.properties
+          cat > parent-app/settings.gradle.kts << 'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "parent-app"
+          include(":app")
+          EOF
+          cat > parent-app/build.gradle.kts << 'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+              id("com.google.gms.google-services") version "4.4.2" apply false
+          }
+          EOF
+          cat > parent-app/app/build.gradle.kts << 'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("com.google.gms.google-services")
+          }
+          android {
+              namespace = "com.jaccksallas.ortu.parent"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.jaccksallas.ortu.parent"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("com.google.firebase:firebase-bom:33.1.0"))
+              implementation("com.google.firebase:firebase-database-ktx")
+              implementation("com.google.firebase:firebase-auth-ktx")
+          }
+          EOF
+          cat > parent-app/app/src/main/AndroidManifest.xml << 'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="Kontrol Orang Tua"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".ParentActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > parent-app/app/src/main/java/com/jaccksallas/ortu/parent/ParentActivity.kt << 'EOF'
+          package com.jaccksallas.ortu.parent
+
+          import android.app.Activity
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.text.InputType
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.*
+          import com.google.firebase.auth.FirebaseAuth
+          import com.google.firebase.database.DataSnapshot
+          import com.google.firebase.database.DatabaseError
+          import com.google.firebase.database.FirebaseDatabase
+          import com.google.firebase.database.ValueEventListener
+
+          class ParentActivity : Activity() {
+
+              private val db = FirebaseDatabase.getInstance().reference
+              private val prefs by lazy { getSharedPreferences("parent", MODE_PRIVATE) }
+              private val dp by lazy { resources.displayMetrics.density }
+              private var code = ""
+              private var locked = false
+
+              private lateinit var root: LinearLayout
+              private lateinit var statusBox: LinearLayout
+              private lateinit var listBox: LinearLayout
+              private lateinit var pkgIn: EditText
+              private lateinit var minIn: EditText
+
+              private val BG = Color.parseColor("#0B1220")
+              private val CARD = Color.parseColor("#162235")
+              private val CARD2 = Color.parseColor("#1E2D45")
+              private val ACCENT = Color.parseColor("#22D3EE")
+              private val GREEN = Color.parseColor("#34D399")
+              private val RED = Color.parseColor("#F87171")
+              private val TEXT = Color.parseColor("#E2E8F0")
+              private val MUTED = Color.parseColor("#94A3B8")
+              private val DARK = Color.parseColor("#0B1220")
+
+              private fun px(v: Int) = (v * dp).toInt()
+
+              private fun rounded(color: Int, radius: Int = 20) = GradientDrawable().apply {
+                  setColor(color)
+                  cornerRadius = px(radius).toFloat()
+              }
+
+              private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+
+              private fun card(): LinearLayout = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL
+                  background = rounded(CARD, 22)
+                  setPadding(px(18), px(16), px(18), px(16))
+                  layoutParams = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  ).apply { bottomMargin = px(14) }
+              }
+
+              private fun text(t: String, size: Float = 15f, color: Int = TEXT, bold: Boolean = false) =
+                  TextView(this).apply {
+                      this.text = t
+                      textSize = size
+                      setTextColor(color)
+                      if (bold) typeface = android.graphics.Typeface.DEFAULT_BOLD
+                      setPadding(0, px(3), 0, px(3))
+                  }
+
+              private fun section(t: String) = text(t, 17f, TEXT, true).apply {
+                  setPadding(px(2), px(14), 0, px(8))
+              }
+
+              private fun button(t: String, bg: Int, fg: Int = DARK, onClick: () -> Unit) = Button(this).apply {
+                  text = t
+                  isAllCaps = false
+                  textSize = 14f
+                  setTextColor(fg)
+                  background = rounded(bg, 16)
+                  setOnClickListener { onClick() }
+                  layoutParams = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, px(48)
+                  ).apply { topMargin = px(8) }
+              }
+
+              private fun row(vararg views: View) = LinearLayout(this).apply {
+                  orientation = LinearLayout.HORIZONTAL
+                  views.forEachIndexed { i, v ->
+                      addView(v, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                          if (i > 0) marginStart = px(8)
+                      })
+                  }
+              }
+
+              private fun input(hint: String, numeric: Boolean = false) = EditText(this).apply {
+                  this.hint = hint
+                  setHintTextColor(MUTED)
+                  setTextColor(TEXT)
+                  textSize = 15f
+                  background = rounded(CARD2, 16)
+                  setPadding(px(14), px(12), px(14), px(12))
+                  if (numeric) inputType = InputType.TYPE_CLASS_NUMBER
+                  layoutParams = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  ).apply { bottomMargin = px(10) }
+              }
+
+              private fun bar(pct: Int, color: Int) = LinearLayout(this).apply {
+                  orientation = LinearLayout.HORIZONTAL
+                  background = rounded(CARD2, 8)
+                  layoutParams = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, px(8)
+                  ).apply { topMargin = px(6); bottomMargin = px(10) }
+                  addView(View(this@ParentActivity).apply { background = rounded(color, 8) },
+                      LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, pct.coerceAtLeast(1).toFloat()))
+                  if (pct < 100) addView(View(this@ParentActivity),
+                      LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, (100 - pct).toFloat()))
+              }
+
+              private fun keyOf(pkg: String) = pkg.trim().replace('.', ',')
+
+              private fun nameOf(key: String): String {
+                  val last = key.substringAfterLast(',')
+                  return when (last) {
+                      "trill", "musically" -> "TikTok"
+                      "youtube" -> "YouTube"
+                      "whatsapp" -> "WhatsApp"
+                      "instagram" -> "Instagram"
+                      else -> last.replaceFirstChar { it.uppercase() }
+                  }
+              }
+
+              private fun write(path: String, value: Any?, ok: String) {
+                  db.child("families/$code/$path").setValue(value)
+                      .addOnSuccessListener { toast(ok) }
+                      .addOnFailureListener { toast("Gagal: ${it.message}") }
+              }
+
+              private fun pkgKey(): String? {
+                  val raw = pkgIn.text.toString().trim()
+                  if (!raw.contains('.')) {
+                      toast("Isi package yang benar, contoh com.ss.android.ugc.trill")
+                      return null
+                  }
+                  return keyOf(raw)
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = BG
+                  root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(px(18), px(28), px(18), px(28))
+                  }
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(BG)
+                      addView(root)
+                  })
+                  FirebaseAuth.getInstance().signInAnonymously()
+                      .addOnSuccessListener { showMain() }
+                      .addOnFailureListener { toast("Login gagal: ${it.message}") }
+              }
+
+              private fun showMain() {
+                  root.removeAllViews()
+                  code = prefs.getString("code", null) ?: (100000..999999).random().toString().also {
+                      prefs.edit().putString("code", it).apply()
+                      db.child("families/$it/created").setValue(System.currentTimeMillis())
+                  }
+
+                  root.addView(text("Kontrol Orang Tua", 26f, TEXT, true))
+                  root.addView(text("Pantau dan atur HP anak dari sini", 14f, MUTED))
+
+                  root.addView(card().apply {
+                      addView(text("KODE KELUARGA", 12f, MUTED, true))
+                      addView(text(code, 34f, ACCENT, true))
+                      addView(text("Masukkan kode ini di HP anak", 13f, MUTED))
+                      addView(button("Salin kode", ACCENT) {
+                          (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                              .setPrimaryClip(ClipData.newPlainText("kode", code))
+                          toast("Kode disalin")
+                      })
+                  })
+
+                  statusBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(statusBox)
+
+                  root.addView(section("Aplikasi cepat"))
+                  root.addView(row(
+                      button("TikTok", CARD2, TEXT) { pkgIn.setText("com.ss.android.ugc.trill") },
+                      button("YouTube", CARD2, TEXT) { pkgIn.setText("com.google.android.youtube") },
+                      button("Instagram", CARD2, TEXT) { pkgIn.setText("com.instagram.android") }
+                  ))
+
+                  root.addView(section("Atur aplikasi"))
+                  pkgIn = input("Package, contoh com.ss.android.ugc.trill")
+                  minIn = input("Batas menit per hari", true)
+                  root.addView(card().apply {
+                      addView(pkgIn)
+                      addView(minIn)
+                      addView(row(
+                          button("Simpan batas", ACCENT) {
+                              val key = pkgKey() ?: return@button
+                              val min = minIn.text.toString().toLongOrNull()
+                              if (min == null) { toast("Isi menit dulu"); return@button }
+                              write("limits/$key", min, "Batas ${nameOf(key)}: $min menit")
+                          },
+                          button("Blokir", RED, TEXT) {
+                              val key = pkgKey() ?: return@button
+                              write("blocked/$key", true, "Terblokir: ${nameOf(key)}")
+                          }
+                      ))
+                      addView(row(
+                          button("Buka blokir", GREEN) {
+                              val key = pkgKey() ?: return@button
+                              write("blocked/$key", null, "Blokir ${nameOf(key)} dibuka")
+                          },
+                          button("Hapus batas", CARD2, TEXT) {
+                              val key = pkgKey() ?: return@button
+                              write("limits/$key", null, "Batas ${nameOf(key)} dihapus")
+                          }
+                      ))
+                  })
+
+                  listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  root.addView(listBox)
+
+                  db.child("families/$code").addValueEventListener(object : ValueEventListener {
+                      override fun onDataChange(s: DataSnapshot) = render(s)
+                      override fun onCancelled(e: DatabaseError) = toast("Gagal sinkron: ${e.message}")
+                  })
+              }
+
+              private fun render(s: DataSnapshot) {
+                  locked = s.child("lock").getValue(Boolean::class.java) == true
+                  val usage = s.child("usage").children.associate { it.key!! to (it.getValue(Long::class.java) ?: 0L) }
+                  val limits = s.child("limits").children.associate { it.key!! to (it.getValue(Long::class.java) ?: 0L) }
+                  val blocked = s.child("blocked").children
+                      .filter { it.getValue(Boolean::class.java) == true }
+                      .map { it.key!! }
+
+                  statusBox.removeAllViews()
+                  statusBox.addView(card().apply {
+                      addView(text("STATUS HP ANAK", 12f, MUTED, true))
+                      addView(text(if (locked) "Terkunci" else "Aktif", 24f, if (locked) RED else GREEN, true))
+                      addView(text("${usage.size} aplikasi tercatat · ${blocked.size} diblokir · ${limits.size} batas", 13f, MUTED))
+                      addView(button(if (locked) "Buka kunci HP" else "Kunci HP sekarang", if (locked) GREEN else RED) {
+                          write("lock", !locked, if (locked) "HP dibuka" else "HP dikunci")
+                      })
+                  })
+
+                  listBox.removeAllViews()
+                  listBox.addView(section("Pemakaian hari ini"))
+                  if (usage.isEmpty()) {
+                      listBox.addView(card().apply {
+                          addView(text("Belum ada data. Pastikan HP anak sudah mulai pengawasan.", 14f, MUTED))
+                      })
+                  } else {
+                      listBox.addView(card().apply {
+                          usage.entries.sortedByDescending { it.value }.forEach { (k, ms) ->
+                              val mins = ms / 60000
+                              val lim = limits[k]
+                              val info = if (lim != null) "$mins / $lim mnt" else "$mins mnt"
+                              addView(text("${nameOf(k)}  ·  $info", 15f, TEXT, true))
+                              addView(text(k.replace(',', '.'), 11f, MUTED))
+                              if (lim != null && lim > 0) {
+                                  val pct = (mins * 100 / lim).coerceAtMost(100).toInt()
+                                  addView(bar(pct, if (pct >= 100) RED else ACCENT))
+                              }
+                          }
+                      })
+                  }
+
+                  listBox.addView(section("Batas harian"))
+                  listBox.addView(card().apply {
+                      if (limits.isEmpty()) addView(text("Belum ada batas.", 14f, MUTED))
+                      limits.forEach { (k, m) ->
+                          addView(row(
+                              text("${nameOf(k)}: $m mnt", 15f, TEXT, true),
+                              button("Hapus", CARD2, TEXT) { write("limits/$k", null, "Batas ${nameOf(k)} dihapus") }
+                          ))
+                      }
+                  })
+
+                  listBox.addView(section("Diblokir"))
+                  listBox.addView(card().apply {
+                      if (blocked.isEmpty()) addView(text("Tidak ada aplikasi yang diblokir.", 14f, MUTED))
+                      blocked.forEach { k ->
+                          addView(row(
+                              text(nameOf(k), 15f, TEXT, true),
+                              button("Buka", GREEN) { write("blocked/$k", null, "Blokir ${nameOf(k)} dibuka") }
+                          ))
+                      }
+                  })
+              }
+          }
+          EOF
+      - name: tulis semua file child-app
+        run: |
+          mkdir -p child-app/app/src/main/java/com/jaccksallas/ortu/child
+          printf 'android.useAndroidX=true\nandroid.enableJetifier=true\n' > child-app/gradle.properties
+          cat > child-app/settings.gradle.kts << 'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "child-app"
+          include(":app")
+          EOF
+          cat > child-app/build.gradle.kts << 'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+              id("com.google.gms.google-services") version "4.4.2" apply false
+          }
+          EOF
+          cat > child-app/app/build.gradle.kts << 'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("com.google.gms.google-services")
+          }
+          android {
+              namespace = "com.jaccksallas.ortu.child"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.jaccksallas.ortu.child"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("com.google.firebase:firebase-bom:33.1.0"))
+              implementation("com.google.firebase:firebase-database-ktx")
+              implementation("com.google.firebase:firebase-auth-ktx")
+          }
+          EOF
+          cat > child-app/app/src/main/AndroidManifest.xml << 'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <application
+                  android:label="Kontrol Orang Tua"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".ChildActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".MonitorService" android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="parental control" />
+                  </service>
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          cat > child-app/app/src/main/java/com/jaccksallas/ortu/child/Util.kt << 'EOF'
+          package com.jaccksallas.ortu.child
+
+          import java.util.Calendar
+
+          fun encodePkg(p: String) = p.replace('.', ',')
+          fun decodePkg(k: String) = k.replace(',', '.')
+
+          fun midnight(): Long = Calendar.getInstance().apply {
+              set(Calendar.HOUR_OF_DAY, 0)
+              set(Calendar.MINUTE, 0)
+              set(Calendar.SECOND, 0)
+              set(Calendar.MILLISECOND, 0)
+          }.timeInMillis
+          EOF
+          cat > child-app/app/src/main/java/com/jaccksallas/ortu/child/BootReceiver.kt << 'EOF'
+          package com.jaccksallas.ortu.child
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val code = context.getSharedPreferences("child", Context.MODE_PRIVATE).getString("code", null)
+                  if (code != null) context.startForegroundService(Intent(context, MonitorService::class.java))
+              }
+          }
+          EOF
+          cat > child-app/app/src/main/java/com/jaccksallas/ortu/child/ChildActivity.kt << 'EOF'
+          package com.jaccksallas.ortu.child
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import com.google.firebase.auth.FirebaseAuth
+
+          class ChildActivity : Activity() {
+              private val prefs by lazy { getSharedPreferences("child", MODE_PRIVATE) }
+              private lateinit var root: LinearLayout
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(40, 40, 40, 40)
+                  }
+                  setContentView(root)
+                  if (prefs.getString("code", null) == null) showPair() else showStatus()
+              }
+
+              private fun btn(text: String, onClick: () -> Unit) = Button(this).apply {
+                  this.text = text
+                  setOnClickListener { onClick() }
+              }
+
+              private fun showPair() {
+                  root.removeAllViews()
+                  val codeIn = EditText(this).apply { hint = "kode keluarga dari orang tua" }
+                  root.addView(codeIn)
+                  root.addView(btn("Hubungkan") {
+                      val code = codeIn.text.toString().trim()
+                      if (code.length != 6) {
+                          Toast.makeText(this, "Kode harus 6 digit", Toast.LENGTH_SHORT).show()
+                          return@btn
+                      }
+                      prefs.edit().putString("code", code).apply()
+                      showStatus()
+                  })
+              }
+
+              private fun showStatus() {
+                  root.removeAllViews()
+                  root.addView(TextView(this).apply {
+                      text = "Terhubung ke keluarga ${prefs.getString("code", "")}"
+                      textSize = 16f
+                  })
+                  root.addView(btn("Izin Usage Access") {
+                      startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                  })
+                  root.addView(btn("Izin tampil di atas aplikasi") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  })
+                  root.addView(btn("Mulai pengawasan") {
+                      FirebaseAuth.getInstance().signInAnonymously()
+                      startForegroundService(Intent(this, MonitorService::class.java))
+                      Toast.makeText(this, "Pengawasan aktif", Toast.LENGTH_SHORT).show()
+                  })
+                  root.addView(btn("Ganti kode") {
+                      prefs.edit().clear().apply()
+                      showPair()
+                  })
+              }
+          }
+          EOF
+          cat > child-app/app/src/main/java/com/jaccksallas/ortu/child/MonitorService.kt << 'EOF'
+          package com.jaccksallas.ortu.child
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.app.usage.UsageEvents
+          import android.app.usage.UsageStatsManager
+          import android.content.Intent
+          import android.graphics.PixelFormat
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.TextView
+          import com.google.firebase.auth.FirebaseAuth
+          import com.google.firebase.database.DataSnapshot
+          import com.google.firebase.database.DatabaseError
+          import com.google.firebase.database.FirebaseDatabase
+          import com.google.firebase.database.ValueEventListener
+
+          class MonitorService : Service() {
+              private val handler = Handler(Looper.getMainLooper())
+              private lateinit var wm: WindowManager
+              private lateinit var usm: UsageStatsManager
+              private val db = FirebaseDatabase.getInstance().reference
+              private var family: String? = null
+              private var overlay: View? = null
+
+              @Volatile private var locked = false
+              @Volatile private var limits: Map<String, Long> = emptyMap()
+              @Volatile private var blocked: Set<String> = emptySet()
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      try { check() } catch (_: Exception) {}
+                      handler.postDelayed(this, 15_000L)
+                  }
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  startInForeground()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  usm = getSystemService(USAGE_STATS_SERVICE) as UsageStatsManager
+                  family = getSharedPreferences("child", MODE_PRIVATE).getString("code", null)
+                  if (family == null) { stopSelf(); return }
+                  FirebaseAuth.getInstance().signInAnonymously().addOnCompleteListener { listenRules() }
+                  handler.post(tick)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onDestroy() {
+                  handler.removeCallbacksAndMessages(null)
+                  hide()
+                  super.onDestroy()
+              }
+
+              private fun listenRules() {
+                  db.child("families/$family").addValueEventListener(object : ValueEventListener {
+                      override fun onDataChange(s: DataSnapshot) {
+                          locked = s.child("lock").getValue(Boolean::class.java) == true
+                          limits = s.child("limits").children.associate {
+                              decodePkg(it.key!!) to (it.getValue(Long::class.java) ?: 0L)
+                          }
+                          blocked = s.child("blocked").children
+                              .filter { it.getValue(Boolean::class.java) == true }
+                              .map { decodePkg(it.key!!) }
+                              .toSet()
+                      }
+                      override fun onCancelled(error: DatabaseError) {}
+                  })
+              }
+
+              private fun check() {
+                  val now = System.currentTimeMillis()
+                  val usage = usm.queryAndAggregateUsageStats(midnight(), now)
+
+                  val report = usage
+                      .filterValues { it.totalTimeInForeground > 0 }
+                      .mapKeys { encodePkg(it.key) }
+                      .mapValues { it.value.totalTimeInForeground }
+                  if (report.isNotEmpty()) db.child("families/$family/usage").updateChildren(report)
+
+                  val fg = foreground(now)
+                  if (fg == null || fg == packageName) { hide(); return }
+
+                  val usedMs = usage[fg]?.totalTimeInForeground ?: 0L
+                  val limitMin = limits[fg]
+                  val reason = when {
+                      locked -> "HP sedang dikunci orang tua"
+                      fg in blocked -> "Aplikasi ini diblokir orang tua"
+                      limitMin != null && usedMs >= limitMin * 60_000L ->
+                          "Batas waktu aplikasi ini sudah habis hari ini"
+                      else -> null
+                  }
+                  if (reason == null) hide() else block(reason)
+              }
+
+              private fun foreground(now: Long): String? {
+                  val ev = usm.queryEvents(now - 60_000L, now)
+                  val e = UsageEvents.Event()
+                  var pkg: String? = null
+                  while (ev.hasNextEvent()) {
+                      ev.getNextEvent(e)
+                      if (e.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) pkg = e.packageName
+                  }
+                  return pkg
+              }
+
+              private fun block(reason: String) {
+                  if (overlay != null) return
+                  val tv = TextView(this).apply {
+                      text = "$reason\n\nMinta tambahan waktu ke orang tua."
+                      gravity = Gravity.CENTER
+                      textSize = 20f
+                      setTextColor(0xFFFFFFFF.toInt())
+                      setBackgroundColor(0xF0000000.toInt())
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  wm.addView(tv, lp)
+                  overlay = tv
+                  startActivity(
+                      Intent(Intent.ACTION_MAIN)
+                          .addCategory(Intent.CATEGORY_HOME)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  )
+              }
+
+              private fun hide() {
+                  overlay?.let { wm.removeView(it) }
+                  overlay = null
+              }
+
+              private fun startInForeground() {
+                  val chId = "pengawasan"
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(
+                      NotificationChannel(chId, "Pengawasan", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val n: Notification = Notification.Builder(this, chId)
+                      .setContentTitle("Pengawasan aktif")
+                      .setContentText("Penggunaan perangkat ini dipantau orang tua")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+                      .setOngoing(true)
+                      .build()
+                  startForeground(1, n)
+              }
+          }
+          EOF
+      - run: cp google-services.json parent-app/app/
+      - run: cp google-services-child.json child-app/app/google-services.json
+      - run: gradle -p parent-app assembleDebug
+      - run: gradle -p child-app assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: "**/build/outputs/apk/debug/*.apk"
